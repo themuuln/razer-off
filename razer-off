@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Control Razer Basilisk V3 Pro lighting on macOS without Synapse.
+
+Prompts for admin password once to send raw USB control transfers
+directly to the device (bypasses macOS HID driver stack, which
+silently blocks vendor-defined HID feature reports on modern macOS).
+
+Usage:
+    razer-off               # turn lights off (persists across reboots)
+    razer-off on            # dim green static
+    razer-off static rrggbb # custom static color
+
+Requires: pyusb, libusb (brew install libusb && pip3 install pyusb)
+"""
+
+import sys
+import subprocess
+import os
+import tempfile
+
+RAZER_VID = 0x1532
+RAZER_PID = 0x00AB
+
+NONE = 0x00
+STATIC = 0x01
+TID = 0x1F
+
+# Raw USB control transfer payload — runs as root via osascript
+PAYLOAD = r"""import usb.core, usb.util, time, sys
+dev = usb.core.find(idVendor=0x1532, idProduct=0x00AB)
+if not dev:
+    print("Razer Basilisk V3 Pro not found")
+    sys.exit(1)
+try:
+    if dev.is_kernel_driver_active(0):
+        dev.detach_kernel_driver(0)
+except:
+    pass
+dev.set_configuration()
+usb.util.claim_interface(dev, 0)
+
+def br(led, eff, r=0, g=0, b=0):
+    ds = 6 if eff == 0 else 9
+    p = [0]*90
+    p[1] = 0x1F
+    p[5] = ds
+    p[6] = 0x0F
+    p[7] = 0x02
+    p[8] = 1
+    p[9] = led
+    p[10] = eff
+    if eff == 1:
+        p[13] = 1
+        p[14] = r
+        p[15] = g
+        p[16] = b
+    crc = 0
+    for i in range(2, 88):
+        crc ^= p[i]
+    p[88] = crc
+    return bytes(p)
+
+eff = EFFVAL
+rr, gg, bb = RVAL, GVAL, BVAL
+
+if eff == 0:
+    dev.ctrl_transfer(0x21, 0x09, 0x0300, 0, br(0x00, 0), 1000)
+    time.sleep(0.05)
+    for lid, nm in [(1,"Logo"),(2,"Scroll"),(3,"Left"),(4,"Right")]:
+        dev.ctrl_transfer(0x21, 0x09, 0x0300, 0, br(lid, 0), 1000)
+        print("  " + nm + " -> OFF")
+        time.sleep(0.03)
+else:
+    label = "#%02x%02x%02x" % (rr, gg, bb)
+    for lid, nm in [(1,"Logo"),(2,"Scroll"),(3,"Left"),(4,"Right")]:
+        dev.ctrl_transfer(0x21, 0x09, 0x0300, 0, br(lid, eff, rr, gg, bb), 1000)
+        print("  " + nm + " -> " + label)
+        time.sleep(0.03)
+
+usb.util.release_interface(dev, 0)
+try:
+    dev.attach_kernel_driver(0)
+except:
+    pass
+"""
+
+
+def main():
+    args = sys.argv[1:]
+    mode = args[0] if args else "off"
+
+    effect, r, g, b = 0, 0, 0, 0
+    if mode == "on":
+        effect, r, g, b = 1, 0, 128, 0
+    elif mode == "off":
+        effect = 0
+    elif mode == "static" and len(args) >= 2:
+        h = args[1].lstrip("#")
+        if len(h) == 6:
+            r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+        effect = 1
+    else:
+        print("Usage: razer-off [off|on|static rrggbb]")
+        sys.exit(1)
+
+    label = "OFF" if effect == 0 else "#%02x%02x%02x" % (r, g, b)
+    basing = "Basilisk V3 Pro" if RAZER_PID == 0x00AB else hex(RAZER_PID)
+    print(basing + " -> " + label)
+    print("(Admin password dialog will appear for raw USB access)\n")
+
+    code = PAYLOAD.replace("EFFVAL", str(effect))
+    code = code.replace("RVAL", str(r)).replace("GVAL", str(g)).replace("BVAL", str(b))
+
+    tmp = tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False)
+    tmp.write(code)
+    tmp_path = tmp.name
+    tmp.close()
+
+    try:
+        result = subprocess.run(
+            ["osascript", "-e", 'do shell script "python3 ' + tmp_path
+             + '" with administrator privileges'],
+            capture_output=True, text=True, timeout=30
+        )
+        os.unlink(tmp_path)
+        if result.returncode != 0:
+            err = result.stderr.strip()
+            if "Not authorized" in err or "-128" in err:
+                print("Cancelled.")
+            else:
+                print("Error:", err)
+            sys.exit(1)
+        print(result.stdout.strip())
+    except subprocess.TimeoutExpired:
+        os.unlink(tmp_path)
+        print("Timed out.")
+
+
+if __name__ == "__main__":
+    main()
